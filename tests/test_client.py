@@ -252,6 +252,26 @@ class TestAsyncReadMeter(unittest.IsolatedAsyncioTestCase):
             self.assertNotIn(cmd, sent)
         self.assertEqual(client.writes[-1][1], CMD_LEAVE_TRANSPARENT)
 
+    async def test_lost_key_presses_are_retried(self) -> None:
+        """A press the meter ignores must not leave cost, units, or rate missing."""
+        script = full_script()
+        load, cost = script[CMD_TOTAL_CONSUMPTION]
+        script[CMD_TOTAL_CONSUMPTION] = [load, [], load, cost]
+        script[CMD_TOTAL_UNITS] = [[], *script[CMD_TOTAL_UNITS]]
+        script[CMD_UNIT_RATE] = [[], *script[CMD_UNIT_RATE]]
+        script[CMD_DISPLAY_RESET] = [[encode_lcd("%%%%%%%%%")] for _ in range(12)]
+        client = FakeBleakClient(script)
+        with (
+            patch.object(client_mod, "COMMAND_PACING_DELAY", 0.0),
+            patch.object(client_mod, "DISCONNECT_ACK_TIMEOUT", 0.05),
+            patch.object(client_mod, "LINE_TIMEOUT", 0.05),
+        ):
+            data = await async_read_meter(client)  # type: ignore[arg-type]
+        self.assertEqual(data.current_load_kw, 0.452)
+        self.assertEqual(data.current_cost_per_hour, 0.14)
+        self.assertEqual(data.total_import_kwh, 12345)
+        self.assertEqual(data.unit_rate, 0.33285)
+
     async def test_balance_only(self) -> None:
         client, data = await self._read(frozenset({SECTION_BALANCE}))
         sent = {w[1] for w in client.writes}
