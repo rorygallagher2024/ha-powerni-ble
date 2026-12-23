@@ -13,6 +13,7 @@ from .coordinator import (
     STORE_VERSION,
     PowerNIDataUpdateCoordinator,
     pairing_issue_id_for_address,
+    unreachable_issue_id_for_address,
 )
 
 PowerNIConfigEntry = ConfigEntry[PowerNIDataUpdateCoordinator]
@@ -33,7 +34,10 @@ async def async_setup_entry(hass: HomeAssistant, entry: PowerNIConfigEntry) -> b
     coordinator = PowerNIDataUpdateCoordinator(hass, entry, address, name)
     await coordinator.async_load_stored_state()
     entry.async_on_unload(coordinator.async_start_advertisement_listener())
-    await coordinator.async_config_entry_first_refresh()
+    entry.async_on_unload(coordinator.async_start_health_monitor())
+    # Load even if this read fails, so retries, alerts, and proxy recovery keep
+    # running when Home Assistant restarts during an outage.
+    await coordinator.async_refresh()
 
     entry.runtime_data = coordinator
     entry.async_on_unload(entry.add_update_listener(_async_update_listener))
@@ -58,6 +62,7 @@ async def async_remove_entry(hass: HomeAssistant, entry: ConfigEntry) -> None:
     address = (entry.data.get(CONF_ADDRESS) or entry.unique_id or "").upper()
     if address:
         ir.async_delete_issue(hass, DOMAIN, pairing_issue_id_for_address(address))
+        ir.async_delete_issue(hass, DOMAIN, unreachable_issue_id_for_address(address))
         locks: dict[str, object] | None = hass.data.get(f"{DOMAIN}_locks")
         if locks is not None:
             locks.pop(address, None)

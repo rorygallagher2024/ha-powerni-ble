@@ -33,11 +33,12 @@
     "step": {
       "init": {
         "title": "Power NI Keypad+ Options",
-        "description": "Adjust how often Home Assistant checks your Freedom Unit (1 to 1440 minutes, default 15) and optionally choose a specific paired Bluetooth proxy or adapter.",
+        "description": "Adjust how often Home Assistant checks your Freedom Unit (1 to 1440 minutes, default 15) and optionally choose a specific paired Bluetooth proxy or adapter.\n\nIf that proxy stops hearing the meter, Home Assistant uses another proxy that has read it before. **Proxies that have read this meter:** {paired}. To add a fallback, pair another proxy, select it here, press Refresh once, then switch back.",
         "data": {
           "scan_interval": "Poll interval (minutes)",
           "proxy_source": "Bluetooth proxy / adapter",
-          "auto_sync_history": "Automatically sync 14-day energy history (every 6 hours)"
+          "auto_sync_history": "Automatically sync 14-day energy history (every 6 hours)",
+          "restart_proxy": "Restart the Bluetooth proxy automatically if it stops hearing the meter"
         }
       }
     }
@@ -121,6 +122,14 @@
     "pairing_required": {
       "title": "Bluetooth pairing required for {name}",
       "description": "Home Assistant could not authenticate with **{name}** (`{address}`) via **{proxy}**.\n\nPower NI Freedom Units require a one-time 6-digit PIN pairing on the Bluetooth adapter or ESPHome proxy connecting to them. Pair the meter with that adapter/proxy (or select your already-paired proxy under **Configure**). If the meter ignores pairing, enter `*159268#` (`B#######` units) or `*0#` (`PNI#####` units) on the keypad to reset its Bluetooth radio."
+    },
+    "proxy_not_hearing": {
+      "title": "Bluetooth proxy has stopped hearing {name}",
+      "description": "**{proxy}** has not heard **{name}** for over two hours, although the fault looks like the proxy's rather than the meter's. It may be offline, or its Bluetooth may have stopped working.\n\nLast successful read: {last_read}\n\n1. Restart the proxy.\n2. If this keeps happening, update the proxy's firmware.\n3. Under **Configure**, you can let Home Assistant restart it automatically.\n\nThis notice clears itself once the proxy hears the meter again."
+    },
+    "meter_unreachable": {
+      "title": "No readings from {name}",
+      "description": "Home Assistant has not been able to read **{name}** for over two hours. Low-balance automations will not trigger while the balance is unavailable.\n\nLast successful read: {last_read}\n\n1. Fully close the Power NI Keypad+ app on every phone. The meter allows only one connection at a time.\n2. Restart the Bluetooth proxy or adapter ({proxy}).\n3. If the phone app cannot connect either, turn the keypad's Bluetooth off and on again (see the troubleshooting guide).\n\nThis notice clears itself after the next successful read."
     }
   }
 }

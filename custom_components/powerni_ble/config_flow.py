@@ -9,6 +9,7 @@ import probatio as vol
 from homeassistant.components.bluetooth import (
     BluetoothServiceInfoBleak,
     async_discovered_service_info,
+    async_scanner_by_source,
     async_scanner_devices_by_address,
 )
 from homeassistant.config_entries import (
@@ -24,8 +25,10 @@ from homeassistant.helpers.device_registry import format_mac
 from .const import (
     CONF_AUTO_SYNC_HISTORY,
     CONF_PROXY_SOURCE,
+    CONF_RESTART_PROXY,
     CONF_SCAN_INTERVAL,
     DEFAULT_AUTO_SYNC_HISTORY,
+    DEFAULT_RESTART_PROXY,
     DEFAULT_SCAN_INTERVAL_MINUTES,
     DOMAIN,
     MAX_SCAN_INTERVAL_MINUTES,
@@ -216,6 +219,14 @@ class PowerNIConfigFlow(ConfigFlow, domain=DOMAIN):
 class PowerNIOptionsFlow(OptionsFlow):
     """Handle options flow for Power NI Keypad+ BLE."""
 
+    def _paired_labels(self, coordinator: Any) -> str:
+        """Name the proxies that have read this meter, so can act as fallbacks."""
+        names = []
+        for source in getattr(coordinator, "_paired_sources", []):
+            scanner = async_scanner_by_source(self.hass, source)
+            names.append(scanner.name if scanner is not None else source)
+        return ", ".join(names) or "-"
+
     async def async_step_init(
         self, user_input: dict[str, Any] | None = None
     ) -> ConfigFlowResult:
@@ -228,6 +239,9 @@ class PowerNIOptionsFlow(OptionsFlow):
                     CONF_PROXY_SOURCE: user_input.get(CONF_PROXY_SOURCE, ""),
                     CONF_AUTO_SYNC_HISTORY: bool(
                         user_input.get(CONF_AUTO_SYNC_HISTORY, DEFAULT_AUTO_SYNC_HISTORY)
+                    ),
+                    CONF_RESTART_PROXY: bool(
+                        user_input.get(CONF_RESTART_PROXY, DEFAULT_RESTART_PROXY)
                     ),
                 },
             )
@@ -304,6 +318,15 @@ class PowerNIOptionsFlow(OptionsFlow):
                     vol.Optional(
                         CONF_AUTO_SYNC_HISTORY, default=current_auto_sync
                     ): bool,
+                    vol.Optional(
+                        CONF_RESTART_PROXY,
+                        default=bool(
+                            self.config_entry.options.get(
+                                CONF_RESTART_PROXY, DEFAULT_RESTART_PROXY
+                            )
+                        ),
+                    ): bool,
                 }
             ),
+            description_placeholders={"paired": self._paired_labels(coordinator)},
         )

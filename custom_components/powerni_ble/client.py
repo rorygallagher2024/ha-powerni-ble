@@ -81,6 +81,9 @@ COMMAND_PACING_DELAY = 0.25
 SURVEY_PACING_DELAY = 0.05
 SURVEY_ACK_TIMEOUT = 5.0
 LINE_TIMEOUT = 4.0
+# Tries per reading before keeping the previous value: the meter sometimes
+# ignores a single key press.
+READ_ATTEMPTS = 2
 TRANSPARENT_ACK_TIMEOUT = 5.0
 KEEPALIVE_ACK_TIMEOUT = 2.0
 RESET_ACK_TIMEOUT = 1.5
@@ -647,6 +650,27 @@ async def async_read_meter(
         except TimeoutError:
             logger.debug("Display reset ACK timed out; continuing")
 
+    async def _read_line(
+        cmd: bytes, pattern: re.Pattern[str], label: str, attempt: int
+    ) -> re.Match[str] | None:
+        """Press a key and return the matching line, or None if it went unanswered."""
+        await _send(cmd)
+        try:
+            _, match = await _wait_matching_line(
+                line_queue, pattern, LINE_TIMEOUT, disconnected=disconnected
+            )
+        except TimeoutError as err:
+            logger.log(
+                logging.DEBUG if attempt < READ_ATTEMPTS else logging.WARNING,
+                "Timed out reading %s (attempt %d/%d, seen_lines=%r)",
+                label,
+                attempt,
+                READ_ATTEMPTS,
+                getattr(err, "seen_lines", []),
+            )
+            return None
+        return match
+
     logger.info("Starting Power NI BLE poll")
     _check_connected(client, disconnected)
     await client.start_notify(NOTIFY_UUID, _on_notify)
@@ -710,32 +734,24 @@ async def async_read_meter(
 
         # 2. Live kW load and current £/hr rate
         if SECTION_LIVE in sections:
-            await _display_reset()
-            try:
-                await _send(CMD_TOTAL_CONSUMPTION)
-                _, match = await _wait_matching_line(
-                    line_queue, RE_LOAD_KW, LINE_TIMEOUT, disconnected=disconnected
+            # The first press shows the load and the second its cost. If either
+            # goes unanswered, reset the display and repeat both, because the
+            # meter may or may not have moved on to the next screen.
+            for attempt in range(1, READ_ATTEMPTS + 1):
+                await _display_reset()
+                load = await _read_line(CMD_TOTAL_CONSUMPTION, RE_LOAD_KW, "load", attempt)
+                if load is not None:
+                    data.current_load_kw = float(load.group(1))
+                cost = await _read_line(
+                    CMD_TOTAL_CONSUMPTION, RE_LOAD_COST, "hourly cost", attempt
                 )
-                assert match is not None
-                data.current_load_kw = float(match.group(1))
-            except TimeoutError as err:
-                logger.warning(
-                    "Timed out reading current kW load (seen_lines=%r)",
-                    getattr(err, "seen_lines", []),
-                )
-
-            try:
-                await _send(CMD_TOTAL_CONSUMPTION)
-                _, match = await _wait_matching_line(
-                    line_queue, RE_LOAD_COST, LINE_TIMEOUT, disconnected=disconnected
-                )
-                assert match is not None
-                data.current_cost_per_hour = float(match.group(1))
-            except TimeoutError as err:
-                logger.warning(
-                    "Timed out reading current hourly cost (seen_lines=%r)",
-                    getattr(err, "seen_lines", []),
-                )
+                if cost is not None:
+                    data.current_cost_per_hour = float(cost.group(1))
+                if (
+                    data.current_load_kw is not None
+                    and data.current_cost_per_hour is not None
+                ):
+                    break
             _emit_progress(
                 PowerNIMeterData(
                     current_load_kw=data.current_load_kw,
@@ -759,19 +775,16 @@ async def async_read_meter(
             await _display_reset()
             seen_import = False
             if SECTION_UNITS in sections:
-                try:
-                    await _send(CMD_TOTAL_UNITS)
-                    _, match = await _wait_matching_line(
-                        line_queue, RE_IMP_UNITS, LINE_TIMEOUT, disconnected=disconnected
+                for attempt in range(1, READ_ATTEMPTS + 1):
+                    if attempt > 1:
+                        await _display_reset()
+                    units = await _read_line(
+                        CMD_TOTAL_UNITS, RE_IMP_UNITS, "total import kWh", attempt
                     )
-                    assert match is not None
-                    data.total_import_kwh = int(match.group(1))
-                    seen_import = True
-                except TimeoutError as err:
-                    logger.warning(
-                        "Timed out reading total import kWh units (seen_lines=%r)",
-                        getattr(err, "seen_lines", []),
-                    )
+                    if units is not None:
+                        data.total_import_kwh = int(units.group(1))
+                        seen_import = True
+                        break
                 _emit_progress(PowerNIMeterData(total_import_kwh=data.total_import_kwh))
 
             if SECTION_EXPORT in sections:
@@ -806,22 +819,14 @@ async def async_read_meter(
 
         # 4. Active unit rate (R1 PRICE in pence -> GBP/kWh)
         if SECTION_RATE in sections:
-            await _display_reset()
-            try:
-                await _send(CMD_UNIT_RATE)
-                _, match = await _wait_matching_line(
-                    line_queue,
-                    RE_UNIT_RATE_PENCE,
-                    LINE_TIMEOUT,
-                    disconnected=disconnected,
+            for attempt in range(1, READ_ATTEMPTS + 1):
+                await _display_reset()
+                rate = await _read_line(
+                    CMD_UNIT_RATE, RE_UNIT_RATE_PENCE, "unit rate", attempt
                 )
-                assert match is not None
-                data.unit_rate = round(float(match.group(1)) / 100.0, 5)
-            except TimeoutError as err:
-                logger.warning(
-                    "Timed out reading unit rate (seen_lines=%r)",
-                    getattr(err, "seen_lines", []),
-                )
+                if rate is not None:
+                    data.unit_rate = round(float(rate.group(1)) / 100.0, 5)
+                    break
             _emit_progress(PowerNIMeterData(unit_rate=data.unit_rate))
 
         # 5. Recent spend (yesterday / last 7 days / last month)

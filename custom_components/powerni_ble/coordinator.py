@@ -31,6 +31,7 @@ from homeassistant.core import HomeAssistant, callback
 from homeassistant.helpers import device_registry as dr
 from homeassistant.helpers import entity_registry as er
 from homeassistant.helpers import issue_registry as ir
+from homeassistant.helpers.event import async_track_time_interval
 from homeassistant.helpers.storage import Store
 from homeassistant.helpers.update_coordinator import DataUpdateCoordinator, UpdateFailed
 from homeassistant.util import dt as dt_util
@@ -48,12 +49,15 @@ from .const import (
     ADVERTISEMENT_WAITING_TIMEOUT_SECONDS,
     CONF_AUTO_SYNC_HISTORY,
     CONF_PROXY_SOURCE,
+    CONF_RESTART_PROXY,
     CONF_SCAN_INTERVAL,
     DEFAULT_AUTO_SYNC_HISTORY,
+    DEFAULT_RESTART_PROXY,
     DEFAULT_SCAN_INTERVAL_MINUTES,
     DISABLED_BY_DEFAULT_ENTITY_KEYS,
     DOMAIN,
     FAILURE_ADV_RECOVERY_COOLDOWN_SECONDS,
+    HEALTH_CHECK_INTERVAL,
     PAIRING_LEARN_MORE_URL,
     POLL_STATUS_CONNECTING,
     POLL_STATUS_ERROR,
@@ -62,6 +66,13 @@ from .const import (
     POLL_STATUS_RETRYING,
     POLL_STATUS_WAITING,
     POLL_TIMEOUT_SECONDS,
+    PROXY_AUTH_COOLDOWN_SECONDS,
+    PROXY_DEAF_SECONDS,
+    PROXY_REPLACE_AFTER_SECONDS,
+    PROXY_RESTART_COOLDOWN_SECONDS,
+    PROXY_RESTART_DEAF_AFTER_SECONDS,
+    PROXY_RESTART_MAX_ATTEMPTS,
+    PROXY_RESTART_SUSPECT_AFTER_SECONDS,
     RSSI_MEDIAN_WINDOW,
     RSSI_MIN_PUBLISH_INTERVAL_SECONDS,
     SECTION_ENTITY_KEYS,
@@ -75,9 +86,20 @@ from .const import (
     SURVEY_MAX_DAYS,
     SURVEY_SYNC_INTERVAL,
     SURVEY_TIMEOUT_SECONDS,
+    TROUBLESHOOTING_URL,
+    UNREACHABLE_ISSUE_AFTER_SECONDS,
     clamp_scan_interval,
     retry_interval_minutes,
     sections_due,
+)
+from .proxy import (
+    async_press_restart,
+    client_class_for_source,
+    connected_source,
+    find_restart_button,
+    heard_recently,
+    seconds_since_scanner_heard_anything,
+    visible_scanners,
 )
 from .survey import aggregate_hourly, parse_survey_blocks
 from .tracking import (
@@ -102,6 +124,11 @@ SURVEY_FAILURE_COOLDOWN = timedelta(minutes=30)
 def pairing_issue_id_for_address(address: str) -> str:
     """Return the repair issue id used for a meter MAC address."""
     return f"pairing_required_{address.lower().replace(':', '_')}"
+
+
+def unreachable_issue_id_for_address(address: str) -> str:
+    """Return the repair issue id used when a meter cannot be reached."""
+    return f"meter_unreachable_{address.lower().replace(':', '_')}"
 
 
 def _get_address_lock(hass: HomeAssistant, address: str) -> asyncio.Lock:
@@ -158,7 +185,19 @@ class PowerNIDataUpdateCoordinator(DataUpdateCoordinator[PowerNIMeterData]):
         self.auto_sync_history: bool = bool(
             config_entry.options.get(CONF_AUTO_SYNC_HISTORY, DEFAULT_AUTO_SYNC_HISTORY)
         )
+        self.restart_proxy: bool = bool(
+            config_entry.options.get(CONF_RESTART_PROXY, DEFAULT_RESTART_PROXY)
+        )
         self._preferred_proxy_source: str | None = None
+        # Proxies that have actually completed a read, so are known to be bonded.
+        self._paired_sources: list[str] = []
+        self._auth_failed_at: dict[str, float] = {}
+        self._last_used_source: str | None = None
+        self._failing_since: float | None = None
+        self._proxy_fault_since: float | None = None
+        self._proxy_deaf = False
+        self._proxy_restart_count = 0
+        self._last_proxy_restart: float | None = None
         self.scan_interval_minutes = clamp_scan_interval(
             config_entry.options.get(CONF_SCAN_INTERVAL, DEFAULT_SCAN_INTERVAL_MINUTES)
         )
@@ -387,6 +426,9 @@ class PowerNIDataUpdateCoordinator(DataUpdateCoordinator[PowerNIMeterData]):
             and not self._survey_task.done()
         ):
             self._survey_task.cancel()
+        self.restart_proxy = bool(
+            options.get(CONF_RESTART_PROXY, DEFAULT_RESTART_PROXY)
+        )
         new_proxy = (options.get(CONF_PROXY_SOURCE) or "").strip()
         if new_proxy != self.proxy_source:
             self.proxy_source = new_proxy
@@ -395,6 +437,8 @@ class PowerNIDataUpdateCoordinator(DataUpdateCoordinator[PowerNIMeterData]):
             self._last_published_rssi = None
             self._last_rssi_publish_monotonic = None
             self._poll_deferred = False
+            self._proxy_fault_since = None
+            self._proxy_restart_count = 0
             self._seed_initial_rssi()
             _LOGGER.debug(
                 "Updated Bluetooth proxy source for %s (%s) to %s",
@@ -437,9 +481,12 @@ class PowerNIDataUpdateCoordinator(DataUpdateCoordinator[PowerNIMeterData]):
                 )
             self._consecutive_failures = 0
             self._last_failure_monotonic = None
+            self._failing_since = None
+            self._update_unreachable_issue()
         else:
             self._consecutive_failures += 1
             self._last_failure_monotonic = time.monotonic()
+            self._mark_failing()
         # DataUpdateCoordinator schedules the next refresh from update_interval
         # after this update returns, so setting it here takes effect immediately.
         self.update_interval = self._next_interval()
@@ -504,6 +551,14 @@ class PowerNIDataUpdateCoordinator(DataUpdateCoordinator[PowerNIMeterData]):
         self._preferred_proxy_source = (
             str(preferred).strip() or None if preferred else None
         )
+        self._paired_sources = [
+            str(source).upper() for source in stored.get("paired_proxy_sources") or []
+        ]
+        if (
+            self._preferred_proxy_source
+            and self._preferred_proxy_source.upper() not in self._paired_sources
+        ):
+            self._paired_sources.append(self._preferred_proxy_source.upper())
         last_top_up = stored.get("last_top_up")
         self._write_with_response = bool(stored.get("write_with_response", False))
         if last_top_up:
@@ -530,6 +585,7 @@ class PowerNIDataUpdateCoordinator(DataUpdateCoordinator[PowerNIMeterData]):
             "last_balance": self._top_up_baseline,
             "last_top_up": last_top_up,
             "preferred_proxy_source": self._preferred_proxy_source,
+            "paired_proxy_sources": list(self._paired_sources),
             "write_with_response": self._write_with_response,
         }
 
@@ -607,17 +663,16 @@ class PowerNIDataUpdateCoordinator(DataUpdateCoordinator[PowerNIMeterData]):
         """Return a human-readable adapter or ESPHome proxy label for Repair issues."""
         if source:
             target = source.upper()
-            for scanner_dev in bluetooth.async_scanner_devices_by_address(
-                self.hass, self.address, connectable=True
-            ):
-                if scanner_dev.scanner.source.upper() == target:
-                    name = (scanner_dev.scanner.name or "").strip()
-                    if not name:
-                        return source
-                    if target in name.upper():
-                        return name
-                    return f"{name} ({source})"
-            return source
+            scanner_dev = visible_scanners(self.hass, self.address).get(target)
+            scanner = (
+                scanner_dev.scanner
+                if scanner_dev is not None
+                else bluetooth.async_scanner_by_source(self.hass, target)
+            )
+            name = (scanner.name or "").strip() if scanner is not None else ""
+            if not name:
+                return source
+            return name if target in name.upper() else f"{name} ({source})"
         return "your Bluetooth adapter / proxy"
 
     def _raise_pairing_issue(self, source: str | None) -> None:
@@ -641,24 +696,260 @@ class PowerNIDataUpdateCoordinator(DataUpdateCoordinator[PowerNIMeterData]):
         """Clear any open pairing Repair issue once an authenticated poll succeeds."""
         ir.async_delete_issue(self.hass, DOMAIN, self.pairing_issue_id)
 
+    @property
+    def primary_source(self) -> str | None:
+        """Return the proxy normally used: the chosen one, else the sticky one."""
+        return (self.proxy_source or self._preferred_proxy_source or "").upper() or None
+
+    def _candidate_sources(self) -> list[str]:
+        """Return known proxies that could reach the meter now, best first.
+
+        The primary proxy comes first while it hears the meter. Every other
+        retry after a failure starts with a fallback, in case the primary still
+        hears the meter but can no longer connect. Only proxies that have read
+        the meter before are used, because connecting through an unpaired one
+        fails and can make the keypad stop responding to pairing.
+        """
+        visible = visible_scanners(self.hass, self.address)
+        now_mono = time.monotonic()
+        for source, failed_at in list(self._auth_failed_at.items()):
+            if now_mono - failed_at >= PROXY_AUTH_COOLDOWN_SECONDS:
+                del self._auth_failed_at[source]
+        primary = self.primary_source
+        fallbacks: list[str] = []
+        rejected: list[str] = []
+        for source in self._paired_sources:
+            if source == primary or source not in visible:
+                continue
+            if not heard_recently(visible[source], self.address):
+                continue
+            if source in self._auth_failed_at:
+                rejected.append(source)
+            else:
+                fallbacks.append(source)
+        if primary is None or primary not in visible:
+            return fallbacks + rejected
+        if fallbacks and (
+            self._consecutive_failures % 2 == 1
+            or not heard_recently(visible[primary], self.address)
+        ):
+            return [*fallbacks, primary, *rejected]
+        return [primary, *fallbacks, *rejected]
+
+    def _fallback_ready(self) -> bool:
+        """Return True if a paired fallback hears the meter when the primary does not."""
+        candidates = self._candidate_sources()
+        if not candidates or candidates[0] == self.primary_source:
+            return False
+        return candidates[0] not in self._auth_failed_at
+
     def _get_ble_device(self) -> BLEDevice | None:
-        """Resolve the target BLEDevice (pinned, auto-sticky bonded, or strongest)."""
+        """Resolve the meter via the primary proxy, a paired fallback, or any proxy."""
+        candidates = self._candidate_sources()
+        if candidates and (
+            self.proxy_source
+            or candidates[0] not in self._auth_failed_at
+            or self._consecutive_failures % 2 == 0
+        ):
+            return visible_scanners(self.hass, self.address)[candidates[0]].ble_device
         if self.proxy_source:
-            for scanner_dev in bluetooth.async_scanner_devices_by_address(
-                self.hass, self.address, connectable=True
-            ):
-                if scanner_dev.scanner.source.upper() == self.proxy_source.upper():
-                    return scanner_dev.ble_device
             return None
-        if self._preferred_proxy_source:
-            preferred = self._preferred_proxy_source.upper()
-            for scanner_dev in bluetooth.async_scanner_devices_by_address(
-                self.hass, self.address, connectable=True
-            ):
-                if scanner_dev.scanner.source.upper() == preferred:
-                    return scanner_dev.ble_device
         return bluetooth.async_ble_device_from_address(
             self.hass, self.address, connectable=True
+        )
+
+    def _route_for(self, ble_device: BLEDevice) -> str | None:
+        """Return the known proxy this BLEDevice belongs to (None: let HA choose)."""
+        visible = visible_scanners(self.hass, self.address)
+        candidates = self._candidate_sources()
+        reported = (_extract_ble_device_source(ble_device) or "").upper()
+        if reported in candidates:
+            return reported
+        # Local adapters do not report a source on the device.
+        for source in candidates:
+            if visible[source].ble_device is ble_device:
+                return source
+        # Never let a chosen proxy be silently swapped for an unpaired one.
+        return self.proxy_source.upper() if self.proxy_source else None
+
+    async def _async_connect(
+        self,
+        ble_device: BLEDevice,
+        route: str | None,
+        on_disconnect: Callable[[Any], None],
+    ) -> BleakClientWithServiceCache:
+        """Connect to the meter, only through `route` when one is given."""
+
+        def _current_device() -> BLEDevice:
+            if route is not None:
+                scanner_dev = visible_scanners(self.hass, self.address).get(route)
+                return scanner_dev.ble_device if scanner_dev else ble_device
+            return self._require_ble_device()
+
+        return await establish_connection(
+            client_class_for_source(route),
+            ble_device,
+            self.device_name,
+            disconnected_callback=on_disconnect,
+            ble_device_callback=_current_device,
+            use_services_cache=True,
+            pair=True,
+            max_attempts=3,
+        )
+
+    def _record_working_source(self, source: str | None) -> None:
+        """Remember a proxy that completed a read as paired."""
+        if not source:
+            return
+        key = source.upper()
+        self._auth_failed_at.pop(key, None)
+        changed = False
+        if key not in self._paired_sources:
+            self._paired_sources.append(key)
+            changed = True
+        # Keep the sticky proxy through a short outage so it is still monitored,
+        # but move on if it has been gone for a day.
+        preferred = self._preferred_proxy_source
+        if preferred is None or (
+            not self.proxy_source
+            and preferred.upper() != key
+            and self._proxy_fault_since is not None
+            and time.monotonic() - self._proxy_fault_since
+            >= PROXY_REPLACE_AFTER_SECONDS
+        ):
+            self._preferred_proxy_source = source
+            self._proxy_fault_since = None
+            changed = True
+        if self._last_used_source != key:
+            if self.primary_source not in (None, key):
+                _LOGGER.warning(
+                    "Reading %s through fallback proxy %s because %s is not working",
+                    self.device_name,
+                    self._format_proxy_label(source),
+                    self._format_proxy_label(self.primary_source),
+                )
+            self._last_used_source = key
+        if changed:
+            self._store.async_delay_save(self._stored_state, STORE_SAVE_DELAY_SECONDS)
+
+    def _mark_failing(self) -> None:
+        """Start the clock for the unreachable-meter alert."""
+        if self._failing_since is None:
+            self._failing_since = time.monotonic()
+
+    def async_start_health_monitor(self) -> Callable[[], None]:
+        """Check proxy health and alerts on a timer, independent of the poll interval."""
+        return async_track_time_interval(
+            self.hass, self._async_check_health, HEALTH_CHECK_INTERVAL
+        )
+
+    async def _async_check_health(self, _now: datetime | None = None) -> None:
+        """Track proxy faults, restart a faulty proxy if allowed, and raise alerts."""
+        if self._connect_lock.locked():
+            # A connected meter does not advertise, so silence means nothing now.
+            return
+        self._update_proxy_fault()
+        self._update_unreachable_issue()
+        await self._async_restart_proxy_if_needed()
+
+    def _update_proxy_fault(self) -> None:
+        """Work out whether the primary proxy, rather than the meter, is at fault."""
+        primary = self.primary_source
+        if primary is None:
+            self._proxy_fault_since = None
+            self._proxy_deaf = False
+            return
+        heard = {
+            source
+            for source, scanner_dev in visible_scanners(self.hass, self.address).items()
+            if heard_recently(scanner_dev, self.address)
+        }
+        if primary in heard:
+            self._proxy_fault_since = None
+            self._proxy_deaf = False
+            if self._failing_since is None:
+                self._proxy_restart_count = 0
+            return
+        silence = seconds_since_scanner_heard_anything(self.hass, primary)
+        self._proxy_deaf = silence is not None and silence >= PROXY_DEAF_SECONDS
+        if silence is None or self._proxy_deaf or heard:
+            if self._proxy_fault_since is None:
+                self._proxy_fault_since = time.monotonic()
+        else:
+            self._proxy_fault_since = None
+
+    async def _async_restart_proxy_if_needed(self) -> None:
+        """Restart a faulty proxy, with a cooldown and an attempt limit."""
+        primary = self.primary_source
+        if not self.restart_proxy or primary is None or self._proxy_fault_since is None:
+            return
+        now_mono = time.monotonic()
+        wait = (
+            PROXY_RESTART_DEAF_AFTER_SECONDS
+            if self._proxy_deaf
+            else PROXY_RESTART_SUSPECT_AFTER_SECONDS
+        )
+        if (
+            now_mono - self._proxy_fault_since < wait
+            or self._proxy_restart_count >= PROXY_RESTART_MAX_ATTEMPTS
+            or (
+                self._last_proxy_restart is not None
+                and now_mono - self._last_proxy_restart < PROXY_RESTART_COOLDOWN_SECONDS
+            )
+        ):
+            return
+        entity_id = find_restart_button(self.hass, primary)
+        if entity_id is None or not await async_press_restart(self.hass, entity_id):
+            return
+        self._last_proxy_restart = now_mono
+        self._proxy_restart_count += 1
+        _LOGGER.warning(
+            "Restarted Bluetooth proxy %s (%s, attempt %d/%d): %s",
+            self._format_proxy_label(primary),
+            entity_id,
+            self._proxy_restart_count,
+            PROXY_RESTART_MAX_ATTEMPTS,
+            "it had stopped hearing every Bluetooth device"
+            if self._proxy_deaf
+            else f"it had stopped hearing {self.device_name} while other proxies could",
+        )
+
+    def _update_unreachable_issue(self) -> None:
+        """Raise a Repair when reads or the main proxy have been down for hours."""
+        now_mono = time.monotonic()
+
+        def _overdue(since: float | None) -> bool:
+            return (
+                since is not None and now_mono - since >= UNREACHABLE_ISSUE_AFTER_SECONDS
+            )
+
+        issue_id = unreachable_issue_id_for_address(self.address)
+        proxy_fault = _overdue(self._proxy_fault_since)
+        if not proxy_fault and not _overdue(self._failing_since):
+            ir.async_delete_issue(self.hass, DOMAIN, issue_id)
+            return
+        last_read = (
+            dt_util.as_local(self.last_successful_read).strftime("%d %b %H:%M")
+            if self.last_successful_read is not None
+            else "-"
+        )
+        ir.async_create_issue(
+            self.hass,
+            DOMAIN,
+            issue_id,
+            is_fixable=False,
+            severity=(
+                ir.IssueSeverity.ERROR
+                if _overdue(self._failing_since)
+                else ir.IssueSeverity.WARNING
+            ),
+            translation_key="proxy_not_hearing" if proxy_fault else "meter_unreachable",
+            translation_placeholders={
+                "name": self.device_name,
+                "proxy": self._format_proxy_label(self.primary_source),
+                "last_read": last_read,
+            },
+            learn_more_url=TROUBLESHOOTING_URL,
         )
 
     async def _async_update_data(self) -> PowerNIMeterData:
@@ -672,12 +963,14 @@ class PowerNIDataUpdateCoordinator(DataUpdateCoordinator[PowerNIMeterData]):
         if (
             not self._force_full_read
             and self.data is not None
+            and not self._fallback_ready()
             and silent_for is not None
             and ADVERTISEMENT_SILENT_SECONDS
             < silent_for
             < ADVERTISEMENT_WAITING_TIMEOUT_SECONDS
         ):
             self._poll_deferred = True
+            self._mark_failing()
             self._check_and_notify_stale(now)
             self._set_poll_status(POLL_STATUS_WAITING)
             remaining = max(60.0, ADVERTISEMENT_WAITING_TIMEOUT_SECONDS - silent_for)
@@ -854,15 +1147,8 @@ class PowerNIDataUpdateCoordinator(DataUpdateCoordinator[PowerNIMeterData]):
 
             try:
                 self._set_poll_status(POLL_STATUS_CONNECTING)
-                client = await establish_connection(
-                    BleakClientWithServiceCache,
-                    ble_device,
-                    self.device_name,
-                    disconnected_callback=_on_disconnect,
-                    ble_device_callback=self._require_ble_device,
-                    use_services_cache=True,
-                    pair=True,
-                    max_attempts=3,
+                client = await self._async_connect(
+                    ble_device, self._route_for(ble_device), _on_disconnect
                 )
                 self._set_poll_status(POLL_STATUS_READING)
                 async with asyncio.timeout(SURVEY_TIMEOUT_SECONDS):
@@ -938,8 +1224,12 @@ class PowerNIDataUpdateCoordinator(DataUpdateCoordinator[PowerNIMeterData]):
             last_err: Exception | None = None
             for attempt in range(1, SESSION_RETRY_ATTEMPTS + 1):
                 ble_device = self._require_ble_device()
-                used_source = _extract_ble_device_source(ble_device) or (
-                    self.proxy_source or None
+                route = self._route_for(ble_device)
+                used_source = (
+                    route
+                    or _extract_ble_device_source(ble_device)
+                    or self.proxy_source
+                    or None
                 )
 
                 client: BleakClientWithServiceCache | None = None
@@ -961,18 +1251,10 @@ class PowerNIDataUpdateCoordinator(DataUpdateCoordinator[PowerNIMeterData]):
                         details,
                         attempt,
                         SESSION_RETRY_ATTEMPTS,
-                        f" via {self.proxy_source}" if self.proxy_source else "",
+                        f" via {route}" if route else "",
                     )
-                    client = await establish_connection(
-                        BleakClientWithServiceCache,
-                        ble_device,
-                        self.device_name,
-                        disconnected_callback=_on_disconnect,
-                        ble_device_callback=self._require_ble_device,
-                        use_services_cache=True,
-                        pair=True,
-                        max_attempts=3,
-                    )
+                    client = await self._async_connect(ble_device, route, _on_disconnect)
+                    used_source = connected_source(client) or used_source
                     self._set_poll_status(POLL_STATUS_READING)
                     data = await async_read_meter(
                         client,
@@ -984,11 +1266,7 @@ class PowerNIDataUpdateCoordinator(DataUpdateCoordinator[PowerNIMeterData]):
                         on_write_mode=self._handle_write_mode,
                     )
                     self._clear_pairing_issue()
-                    if used_source and used_source != self._preferred_proxy_source:
-                        self._preferred_proxy_source = used_source
-                        self._store.async_delay_save(
-                            self._stored_state, STORE_SAVE_DELAY_SECONDS
-                        )
+                    self._record_working_source(used_source)
                     return data
                 except (BleakError, PowerNIProtocolError, TimeoutError) as err:
                     last_err = err
@@ -1012,6 +1290,10 @@ class PowerNIDataUpdateCoordinator(DataUpdateCoordinator[PowerNIMeterData]):
                     else:
                         if is_auth_or_pairing_error(err):
                             self._raise_pairing_issue(used_source)
+                            if used_source:
+                                self._auth_failed_at[used_source.upper()] = (
+                                    time.monotonic()
+                                )
                             if (
                                 not self.proxy_source
                                 and self._preferred_proxy_source

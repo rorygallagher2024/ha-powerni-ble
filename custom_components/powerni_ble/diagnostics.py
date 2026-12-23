@@ -84,6 +84,15 @@ async def async_get_config_entry_diagnostics(
             "auto_sync_history": coordinator.auto_sync_history,
             "write_with_response": coordinator._write_with_response,
             "preferred_proxy_source": coordinator._preferred_proxy_source,
+            "paired_proxy_count": len(coordinator._paired_sources),
+            "using_fallback_proxy": (
+                coordinator._last_used_source is not None
+                and coordinator._last_used_source != coordinator.primary_source
+            ),
+            "restart_proxy": coordinator.restart_proxy,
+            "proxy_fault": coordinator._proxy_fault_since is not None,
+            "proxy_deaf": coordinator._proxy_deaf,
+            "proxy_restart_count": coordinator._proxy_restart_count,
             "poll_status": coordinator.poll_status,
             "last_error": _redact_error(
                 coordinator.last_error,
@@ -92,6 +101,7 @@ async def async_get_config_entry_diagnostics(
                     coordinator.device_name,
                     coordinator.proxy_source,
                     coordinator._preferred_proxy_source,
+                    *coordinator._paired_sources,
                     entry.title,
                     entry.unique_id,
                     *(str(s["source"]) for s in scanners if s.get("source")),

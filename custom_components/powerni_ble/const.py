@@ -55,17 +55,36 @@ FAILURE_ADV_RECOVERY_COOLDOWN_SECONDS = 15.0
 RSSI_MIN_PUBLISH_INTERVAL_SECONDS = 60.0
 RSSI_MEDIAN_WINDOW = 15
 
+# Proxy health. A proxy is "deaf" when it hears no Bluetooth device at all, and
+# suspect when other scanners hear the meter but it does not. A meter nobody can
+# hear is usually connected to the phone app, so that never triggers a restart.
+HEALTH_CHECK_INTERVAL = timedelta(minutes=5)
+PROXY_DEAF_SECONDS = 300.0
+PROXY_RESTART_DEAF_AFTER_SECONDS = 600.0
+PROXY_RESTART_SUSPECT_AFTER_SECONDS = 1800.0
+PROXY_RESTART_COOLDOWN_SECONDS = 3600.0
+PROXY_RESTART_MAX_ATTEMPTS = 3
+PROXY_AUTH_COOLDOWN_SECONDS = 3600.0
+PROXY_REPLACE_AFTER_SECONDS = 86400.0
+UNREACHABLE_ISSUE_AFTER_SECONDS = 7200.0
+
 # Options
 CONF_AUTO_SYNC_HISTORY = "auto_sync_history"
 CONF_PROXY_SOURCE = "proxy_source"
+CONF_RESTART_PROXY = "restart_proxy"
 CONF_SCAN_INTERVAL = "scan_interval"
 DEFAULT_AUTO_SYNC_HISTORY = True
+DEFAULT_RESTART_PROXY = False
 DEFAULT_SCAN_INTERVAL_MINUTES = 15
 MIN_SCAN_INTERVAL_MINUTES = 1
 MAX_SCAN_INTERVAL_MINUTES = 1440
 PAIRING_LEARN_MORE_URL = (
     "https://github.com/rorygallagher2024/ha-powerni-ble"
     "#prerequisites-one-time-6-digit-pin-pairing"
+)
+
+TROUBLESHOOTING_URL = (
+    "https://github.com/rorygallagher2024/ha-powerni-ble#troubleshooting"
 )
 
 # After a failed poll, retry sooner than the normal interval (minutes, per

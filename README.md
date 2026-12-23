@@ -148,6 +148,7 @@ Or install directly from the UI:
 2. Click **Configure** on the integration at any time to adjust:
    - **Poll interval (minutes):** How often Home Assistant checks your meter — `1` to `1440` minutes (default `15`).
    - **Bluetooth proxy / adapter:** Leave on **Automatic** to remember and reuse your paired proxy automatically, or pick a specific proxy if more than one can reach your keypad.
+   - **Restart the Bluetooth proxy automatically if it stops hearing the meter:** Off by default, because a restart briefly interrupts anything else that device does. Needs an ESPHome proxy with a restart button in Home Assistant. See [Built-In Resilience](#built-in-resilience).
    - **Automatically sync 14-day energy history (every 6 hours):** Turn off if you only want manual **Sync energy history** imports (helpful if you already track whole-home energy with solar inverters or power clamps).
 
 <p align="center">
@@ -338,6 +339,9 @@ The Freedom Unit only allows one Bluetooth connection at a time, so Home Assista
 - **Pauses cleanly for the phone app:** While the Power NI app is connected to your meter, Home Assistant notices the meter is busy, pauses quietly in **`Waiting for meter`** status without error logs, and catches up as soon as the app disconnects (after 30 minutes of silence it switches to **`Error`** so prolonged issues are visible, while still auto-recovering the moment the meter reappears).
 - **Live progress updates:** Pressing **Refresh** updates **Poll status** immediately and shows **Balance**, **Days left**, and **Current load** in ~6–10 seconds without waiting for slower spend figures to finish.
 - **Automatic retries:** If Bluetooth drops mid-read, it pauses briefly and retries once right away, then falls back to quick retries (`1`, `2`, and `5` minutes) until the meter is back.
+- **Falls back to another paired proxy:** If your usual proxy stops hearing the meter or can't connect, Home Assistant uses another proxy that has already read this meter, then switches back. A chosen proxy is never swapped for one that hasn't been paired. To add a fallback, pair a second proxy, select it under **Configure**, press **Refresh** once, then switch back.
+- **Restarts a stuck proxy (optional):** Some ESPHome proxies stay online but stop hearing Bluetooth. When enabled, Home Assistant presses the proxy's restart button after about 10–15 minutes if it hears no Bluetooth devices at all, or about 30–35 minutes if only the meter is missing while another proxy can still hear it. It waits at least an hour between restarts and stops after 3. It doesn't restart when no proxy can hear the meter, since that usually means the phone app is connected.
+- **Repair notices:** After two hours without a reading, or with your usual proxy not working, a notice appears under **Settings → System → Repairs**. It clears itself on recovery.
 - **No sudden "Unavailable" flickers:** Readings stay visible during brief Bluetooth dropouts and only go unavailable if a reading is over 24 hours old (or 3 missed polls).
 
 ## Troubleshooting
@@ -347,6 +351,15 @@ The Freedom Unit only allows one Bluetooth connection at a time, so Home Assista
 
 - Check **Signal strength** (`dBm`) on the device page or in **Configure**. Stronger than **`-80 dBm`** is recommended (values closer to `0`, like `-70 dBm`, are stronger; weaker than `-88 dBm` can drop mid-read).
 - Move your Home Assistant Bluetooth adapter or ESPHome Bluetooth Proxy closer to the keypad (same room or hallway).
+
+</details>
+
+<details>
+<summary><strong>Readings stop but the phone app still connects</strong></summary>
+
+- The proxy's Bluetooth has probably stopped working, even if its other sensors still update. Restart the proxy, and readings should resume within a few minutes.
+- If it keeps happening, update the proxy's firmware. ESPHome `2026.1.x` has a [known fault](https://github.com/esphome/esphome/issues/13560) where proxies stop passing on Bluetooth data after a day or so.
+- Turn on the automatic restart option under **Configure**, and consider pairing a second proxy as a fallback.
 
 </details>
 
